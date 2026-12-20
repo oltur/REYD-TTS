@@ -16,6 +16,7 @@ Web API:
 
 import argparse
 import base64
+import hmac
 import io
 import json
 import os
@@ -42,6 +43,37 @@ FIGSHARE_TEXTGRIDS = {
 
 ORTHOGRAPHIES = ("yivo_respelled", "yivo_original", "hasidic")
 SPEAKERS = {0: "male Lithuanian", 1: "female Lithuanian", 2: "male Polish"}
+
+
+# ── API authentication ─────────────────────────────────────────────────────────
+#
+# The site sits behind Cloudflare Access (interactive login). /synthesize is
+# exempted there so scripts can reach it, which means the exemption has to be
+# closed here instead: a request is accepted only if it carries a known API key,
+# or if Cloudflare Access already authenticated the caller.
+#
+# Keys come from REYD_API_KEYS as a comma-separated list. Empty list = open,
+# which is the right default for someone running this locally.
+
+API_KEYS = frozenset(
+    k.strip() for k in os.environ.get("REYD_API_KEYS", "").split(",") if k.strip()
+)
+# Set by Cloudflare on requests that passed Access; a client cannot forge it,
+# because Cloudflare strips inbound copies of its own Cf-Access-* headers.
+ACCESS_EMAIL_HEADER = "Cf-Access-Authenticated-User-Email"
+
+# Which key the browser UI embeds. Named separately so a key handed to another
+# client can be rotated without touching the page, and vice versa.
+UI_API_KEY = os.environ.get("REYD_UI_API_KEY", "").strip() or (
+    sorted(API_KEYS)[0] if API_KEYS else ""
+)
+
+
+def _key_is_valid(presented: str) -> bool:
+    """Constant-time membership test, so timing can't reveal a key."""
+    if not presented:
+        return False
+    return any(hmac.compare_digest(presented, known) for known in API_KEYS)
 
 
 # ── setup ──────────────────────────────────────────────────────────────────────
@@ -803,6 +835,8 @@ UI_HTML = """<!DOCTYPE html>
 </footer>
 
 <script>
+const UI_API_KEY = '__UI_API_KEY__';
+
 function updateShareURL() {
   const text    = document.getElementById('text').value;
   const orth    = document.getElementById('orth').value;
@@ -849,7 +883,13 @@ async function synthesize() {
   try {
     const res = await fetch(`/synthesize?orth=${orth}&speaker=${speaker}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      headers: Object.assign(
+        { 'Content-Type': 'text/plain; charset=utf-8' },
+        // /synthesize is exempt from Cloudflare Access so scripts can reach it,
+        // so this page has to authenticate like any other client. The page
+        // itself is behind Access, so only signed-in users ever see the key.
+        UI_API_KEY ? { 'X-API-Key': UI_API_KEY } : {}
+      ),
       body: text
     });
 
@@ -901,12 +941,22 @@ OG_IMAGE_PATH = ROOT / "og.png"
 
 UI_HTML = UI_HTML.replace("__FAVICON_HREF__", FAVICON_DATA_URI)
 UI_HTML = UI_HTML.replace("__PUBLIC_URL__", PUBLIC_URL)
+# The browser UI must present a key once /synthesize bypasses Access.
+# Safe to embed: the page is only served to users Access has let in.
+UI_HTML = UI_HTML.replace("__UI_API_KEY__", UI_API_KEY)
 
 
 # ── API docs (Swagger/OpenAPI) ───────────────────────────────────────────────────
 
 OPENAPI_SPEC = {
     "openapi": "3.0.3",
+    "security": [{"ApiKeyAuth": []}, {"BearerAuth": []}],
+    "components": {
+        "securitySchemes": {
+            "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+            "BearerAuth": {"type": "http", "scheme": "bearer"},
+        }
+    },
     "info": {
         "title": "REYD Yiddish TTS API",
         "description": "Synthesizes Yiddish speech from text using FastSpeech2 + HiFi-GAN.",
@@ -956,6 +1006,7 @@ OPENAPI_SPEC = {
                             "text/html": {"schema": {"type": "string"}},
                         },
                     },
+                    "401": {"description": "Missing or invalid API key (send X-API-Key or Authorization: Bearer)"},
                     "400": {"description": "Invalid request (missing/invalid text, orth, or speaker)"},
                     "413": {"description": "Text exceeds the per-request character limit, or the body exceeds the byte limit"},
                 },
@@ -975,6 +1026,7 @@ OPENAPI_SPEC = {
                             "text/html": {"schema": {"type": "string"}},
                         },
                     },
+                    "401": {"description": "Missing or invalid API key (send X-API-Key or Authorization: Bearer)"},
                     "400": {"description": "Invalid request (missing/invalid text, orth, or speaker)"},
                     "413": {"description": "Text exceeds the per-request character limit, or the body exceeds the byte limit"},
                 },
@@ -1024,6 +1076,7 @@ MAX_TEXT_CHARS = int(os.environ.get("REYD_MAX_CHARS", 4096))
 # is read. Yiddish is 2 bytes per character in UTF-8 and combining marks count
 # as characters in their own right, so 4x the character limit is ample headroom.
 MAX_BODY_BYTES = int(os.environ.get("REYD_MAX_BODY_BYTES", MAX_TEXT_CHARS * 4 + 1024))
+
 CACHE_MAX_BYTES = int(os.environ.get("REYD_CACHE_BYTES", 64 * 1024 * 1024))
 
 _cache = OrderedDict()
@@ -1217,7 +1270,37 @@ def serve(default_orth: str, default_speaker: int, port: int):
                     return
             self._synthesize(qs)
 
+        def _authorized(self) -> bool:
+            """True if this caller may synthesise.
+
+            Either Cloudflare Access vouched for them (interactive login), or
+            they presented a known API key. With no keys configured the service
+            is open, which is what a local run wants.
+            """
+            if not API_KEYS:
+                return True
+            if self.headers.get(ACCESS_EMAIL_HEADER):
+                return True
+            presented = (
+                self.headers.get("X-API-Key")
+                or self.headers.get("Api-Key")
+                or ""
+            ).strip()
+            if not presented:
+                auth = (self.headers.get("Authorization") or "").strip()
+                if auth.lower().startswith("bearer "):
+                    presented = auth[7:].strip()
+            return _key_is_valid(presented)
+
         def _synthesize(self, qs):
+            # Checked before the query string is even parsed, so an unauthorised
+            # caller cannot make the box do work or learn what it validates.
+            if not self._authorized():
+                self._send_json(401, {
+                    "error": "missing or invalid API key; send it as "
+                             "X-API-Key or Authorization: Bearer <key>"
+                }, close=True)
+                return
             try:
                 text     = qs.get("text", "").strip()
                 orth     = qs.get("orth", default_orth)
