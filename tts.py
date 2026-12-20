@@ -299,6 +299,8 @@ def _synthesize_samples(engine: dict, text: str, orth: str, speaker_id: int):
 
     cleaners = preprocess_config["preprocessing"]["text"]["text_cleaners"]
     sequence = np.array(text_to_sequence(phone_str, cleaners))
+    if len(sequence) == 0:
+        raise ValueError("text contains no recognizable Yiddish characters")
 
     ids       = raw_texts = [processed[:100]]
     speakers  = np.array([speaker_id])
